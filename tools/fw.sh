@@ -22,8 +22,62 @@ die() { echo "fw.sh: $*" >&2; exit 1; }
 
 # Our changes to the SDK live as patches in this repo (the SDK is a pinned
 # submodule, not a fork). Apply each one unless it's already in place.
+#
+# A copy of what was applied is kept in the SDK's git directory. When a patch
+# changes (a pull), the old copies are taken back out first, provided that
+# leaves the SDK checkout clean, i.e. it held nothing but our patches; and the
+# build's sdkconfig is dropped, since it keeps its own values over the
+# overlays the new patches may have changed.
+APPLIED=""
+unapply_old() { # DIR: take the patches in DIR back out, last first
+    [[ -d "$1" ]] || return 1
+    local old=() p i j
+    for p in "$1"/*.patch; do old+=("$p"); done
+    for ((i = ${#old[@]} - 1; i >= 0; i--)); do
+        if ! git -C "$SDK" apply --reverse "${old[i]}" 2>/dev/null; then
+            for ((j = i + 1; j < ${#old[@]}; j++)); do git -C "$SDK" apply "${old[j]}"; done
+            return 1 # not these: put back what came out
+        fi
+    done
+    [[ -z "$(git -C "$SDK" status --porcelain)" ]] && return 0
+    for p in "${old[@]}"; do git -C "$SDK" apply "$p"; done
+    return 1
+}
+
+# Before the copy was kept: try the patches as earlier commits had them.
+unapply_committed() {
+    local rev tmp p ok=1
+    tmp="$(mktemp -d)"
+    for rev in $(git -C "$ROOT" log --format=%H -n 20 -- patches/muse-gadget-sdk); do
+        rm -rf "$tmp"/*
+        for p in $(git -C "$ROOT" ls-tree --name-only "$rev" patches/muse-gadget-sdk/); do
+            git -C "$ROOT" show "$rev:$p" > "$tmp/$(basename "$p")"
+        done
+        if unapply_old "$tmp"; then ok=0; break; fi
+    done
+    rm -rf "$tmp"
+    return $ok
+}
+
+all_applied() {
+    local p
+    for p in "$PATCHES"/*.patch; do
+        git -C "$SDK" apply --reverse --check "$p" 2>/dev/null || return 1
+    done
+}
+
 apply_patches() {
     git -C "$ROOT" submodule update --init third_party/muse-gadget-sdk
+    APPLIED="$(git -C "$SDK" rev-parse --absolute-git-dir)/fw-applied-patches"
+    if [[ -n "$(git -C "$SDK" status --porcelain)" ]] && ! all_applied; then
+        if [[ -d "$APPLIED" ]]; then
+            unapply_old "$APPLIED"
+        else
+            unapply_committed
+        fi || die "the SDK patches changed, and the SDK checkout has other local changes"
+        echo "fw.sh: took out the previous SDK patches"
+        rm -f "$BUILD/sdkconfig"
+    fi
     local p
     for p in "$PATCHES"/*.patch; do
         if git -C "$SDK" apply --reverse --check "$p" 2>/dev/null; then
@@ -34,6 +88,12 @@ apply_patches() {
         git -C "$SDK" apply "$p"
         echo "fw.sh: applied $(basename "$p")"
     done
+    rm -rf "$APPLIED" && cp -R "$PATCHES" "$APPLIED"
+    # An sdkconfig keeps its values over the overlays: start it again from
+    # them when ours changed since.
+    if [[ -f "$BUILD/sdkconfig" && "$ROOT/firmware/sdkconfig.todo" -nt "$BUILD/sdkconfig" ]]; then
+        rm -f "$BUILD/sdkconfig"
+    fi
 }
 
 # Hand the token to the build without printing it or letting git see it.

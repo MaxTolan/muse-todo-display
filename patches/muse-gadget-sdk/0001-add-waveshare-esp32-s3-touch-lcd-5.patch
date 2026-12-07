@@ -49,7 +49,7 @@ new file mode 100644
 index 0000000..ca88031
 --- /dev/null
 +++ b/esp32/components/muse/boards/board_waveshare_s3_lcd5.c
-@@ -0,0 +1,484 @@
+@@ -0,0 +1,502 @@
 +/*
 + * Copyright (c) Meta Platforms, Inc. and affiliates.
 + * Licensed under the Apache License, Version 2.0.
@@ -219,7 +219,12 @@ index 0000000..ca88031
 +        .in_color_format = LCD_COLOR_FMT_RGB565,
 +        .out_color_format = LCD_COLOR_FMT_RGB565,
 +        .num_fbs = 2,
-+        .bounce_buffer_size_px = LCD_W * 10,
++        /* 20 rows: the interrupt refilling a bounce buffer from PSRAM must
++         * finish before the panel has sent the other one. With 10 rows
++         * (~0.5 ms) it sometimes didn't while LVGL was busy in PSRAM, and the
++         * panel sent the start of a row from 20 rows earlier: torn stripes
++         * along the top of the portrait screen. */
++        .bounce_buffer_size_px = LCD_W * 20,
 +        .dma_burst_size = 64,
 +        .hsync_gpio_num = GPIO_NUM_46,
 +        .vsync_gpio_num = GPIO_NUM_3,
@@ -287,8 +292,10 @@ index 0000000..ca88031
 +/* Hand the back buffer to the driver and wait until it's the one being sent. */
 +static void show_buffer(uint8_t *fb)
 +{
-+    xSemaphoreTake(s_frame_done, 0); /* drop a stale signal */
 +    esp_lcd_panel_draw_bitmap(s_panel, 0, 0, LCD_W, LCD_H, fb);
++    /* Only a frame that ends after the hand-over switches buffers: drop any
++     * signal from before it (dropping one from just after costs a frame). */
++    xSemaphoreTake(s_frame_done, 0);
 +    /* One frame is ~26 ms at 16 MHz; don't hang the UI if the signal is lost. */
 +    xSemaphoreTake(s_frame_done, pdMS_TO_TICKS(60));
 +}
@@ -334,14 +341,25 @@ index 0000000..ca88031
 +
 +static void flush(lv_display_t *disp, const lv_area_t *area, uint8_t *px)
 +{
-+    /* Turn the strip into the back buffer. */
++    /* Turn the strip into the back buffer, one panel row (a strip column) at
++     * a time, so the PSRAM writes are sequential: written pixel by pixel down
++     * the panel, every pixel dirtied its own cache line and the write-backs
++     * crowded out the display's own reads. */
 +    const uint16_t *p = (const uint16_t *)px;
 +    uint16_t *back = s_fb[!s_front];
-+    for (int32_t y = area->y1; y <= area->y2; y++) {
-+        for (int32_t x = area->x1; x <= area->x2; x++) {
-+            int32_t X, Y;
-+            to_panel(x, y, &X, &Y);
-+            back[Y * LCD_W + X] = *p++;
++    const int32_t w = area->x2 - area->x1 + 1;
++    const int32_t h = area->y2 - area->y1 + 1;
++    for (int32_t x = area->x1; x <= area->x2; x++) {
++        int32_t X, Y;
++        to_panel(x, area->y1, &X, &Y);
++        uint16_t *row = &back[Y * LCD_W + X];
++        const uint16_t *col = p + (x - area->x1);
++        for (int32_t i = 0; i < h; i++) {
++#if ROTATION == 90
++            row[i] = col[i * w];    /* down the strip = along the panel row */
++#else
++            row[-i] = col[i * w];
++#endif
 +        }
 +    }
 +    int32_t X1, Y1, X2, Y2;
@@ -549,7 +567,7 @@ new file mode 100644
 index 0000000..f182b69
 --- /dev/null
 +++ b/esp32/devices/sdkconfig.muse-waveshare-s3-lcd5
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,39 @@
 +# Copyright (c) Meta Platforms, Inc. and affiliates.
 +# Licensed under the Apache License, Version 2.0.
 +#
@@ -584,6 +602,10 @@ index 0000000..f182b69
 +
 +# The RGB panel continuously scans its PSRAM frame buffer.
 +CONFIG_LCD_RGB_RESTART_IN_VSYNC=y
++# Its bounce-buffer interrupt runs from IRAM: code runs from PSRAM here
++# (SPIRAM_XIP_FROM_PSRAM), and a handler fetched through the cache was
++# sometimes too late to refill the buffer the panel was about to send.
++CONFIG_LCD_RGB_ISR_IRAM_SAFE=y
 +CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=8
 diff --git a/esp32/tools/muse/avatar.py b/esp32/tools/muse/avatar.py
 index 884941f..3891dd3 100644

@@ -41,8 +41,13 @@ Lamicall phone/tablet dock stand (pink), holds the board upright on the desk. Ar
   provisioning. Never add an AP portal.
 - GT911 occasionally reports a single spurious "no touch" mid-hold (I2C read glitch). If tap
   handling flickers, debounce: treat touch as ended only after ~60 ms with no contact.
-- Framebuffer lives in PSRAM; the SDK's LCD-7 port already uses a bounce buffer
-  (`LCD_W * 10` px) and `CONFIG_LCD_RGB_RESTART_IN_VSYNC=y` — reuse both.
+- Framebuffer lives in PSRAM, sent through bounce buffers, with
+  `CONFIG_LCD_RGB_RESTART_IN_VSYNC=y` (as the SDK's LCD-7 port). The LCD-7's `LCD_W * 10` px
+  bounce buffer was too small here: in portrait the top of the screen showed torn stripes with
+  bits of content from 20 px to the side (Dec 7), the panel sending the start of a row before
+  the interrupt had refilled it. Now `LCD_W * 20` px, the interrupt in IRAM
+  (`CONFIG_LCD_RGB_ISR_IRAM_SAFE=y`; code otherwise runs from PSRAM), and the portrait flush
+  writes the frame buffer row by row.
 - **GPIO0 (BOOT) is RGB data line D6**, so the BOOT button can't be polled while the panel
   runs. Pairing is confirmed by touch instead (same as the SDK's LCD-7 port).
 
